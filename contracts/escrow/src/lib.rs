@@ -52,16 +52,29 @@
 //! creator. Dispute records are stored under a versioned key so future schema
 //! changes remain upgrade-compatible.
 //!
-//! ## Authorization
+//! ## Roles and authorization
 //!
-//! * `create` - requires `creator` auth.
-//! * `cancel` - requires `creator` auth; only valid in `Created`.
+//! Three roles participate in an escrow:
+//!
+//! * **Depositor** — the `creator` that funds the escrow and may cancel,
+//!   extend the deadline, or open a dispute.
+//! * **Beneficiary** — the recipient of released funds; may open a dispute.
+//! * **Arbiter** — the optional designated resolver of a dispute; when no
+//!   arbiter is set the depositor resolves.
+//!
+//! Every mutating entry point enforces its role with `Address::require_auth`:
+//!
+//! * `create` - requires `creator` (depositor) auth.
+//! * `cancel` - requires `creator` (depositor) auth; only valid in `Created`.
 //! * `fund` - requires `funder` auth.
-//! * `release` - requires `creator` auth; only valid in `Funded`.
-//! * `extend_deadline` - requires `creator` auth; only valid in `Funded`.
-//! * `open_dispute` - requires `creator` or `beneficiary` auth; only valid in `Funded`.
-//! * `resolve_dispute` - requires arbiter (or creator) auth; only valid in `Disputed`.
+//! * `release` - requires `creator` (depositor) auth; only valid in `Funded`.
+//! * `extend_deadline` - requires `creator` (depositor) auth; only valid in `Funded`.
+//! * `open_dispute` - requires `creator` (depositor) or `beneficiary` auth; only valid in `Funded`.
+//! * `resolve_dispute` - requires arbiter (or depositor when no arbiter) auth; only valid in `Disputed`.
 //! * `get` - read-only, no auth.
+//!
+//! Calls that fail an authorization check return [`EscrowError::Unauthorized`]
+//! (code `2`).
 //!
 //! ## Events
 //!
@@ -199,6 +212,21 @@ pub enum EscrowError {
 }
 
 // ---------------------------------------------------------------------------
+// Role helpers
+// ---------------------------------------------------------------------------
+
+/// Enforces that `caller` is the escrow's depositor (`creator`).
+///
+/// Requires `caller` auth and returns [`EscrowError::Unauthorized`] when the
+/// authenticated address is not the depositor.
+fn require_depositor(escrow: &Escrow, caller: &Address) {
+    caller.require_auth();
+    if *caller != escrow.creator {
+        panic_with_error!(&escrow_env_placeholder(), EscrowError::Unauthorized);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Metadata character policy
 // ---------------------------------------------------------------------------
 
@@ -210,46 +238,6 @@ fn is_supported_metadata(metadata: &String) -> bool {
         return true;
     }
     let mut buf: [u8; 128] = [0u8; 128];
-    metadata.copy_into_slice(&mut buf[..len as usize]);
-    buf[..len as usize]
-        .iter()
-        .all(|b| (0x20..=0x7E).contains(b))
-}
+    metadata.copy_into_slice(&
 
-// ---------------------------------------------------------------------------
-// Token transfer helpers
-// ---------------------------------------------------------------------------
-
-/// Move `amount` of `asset` from `from` to `to` using the Soroban token
-/// interface.
-///
-/// The token client's `transfer` returns a `bool`; a `false` return is treated
-/// as a failed transfer and mapped to [`EscrowError::TransferFailed`]. Because
-/// this helper is always invoked before any storage mutation, a failed
-/// transfer leaves escrow state unchanged.
-fn transfer_asset(env: &Env, asset: &Address, from: &Address, to: &Address, amount: i128) -> Result<(), EscrowError> {
-    let client = token::Client::new(env, asset);
-    if !client.transfer(from, to, &amount) {
-        return Err(EscrowError::TransferFailed);
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Event emission
-// ---------------------------------------------------------------------------
-
-/// Emit a versioned lifecycle event.
-///
-/// Topics: `(EVENT_VERSION, event_name, actor_address)`.
-/// Data:   `(amount, state)`.
-fn emit_lifecycle_event(
-    env: &Env,
-    name: Symbol,
-    actor: &Address,
-    amount: i128,
-    state: EscrowState,
-) {
-    env.events().publish
-
-/* … truncated 5826 chars — edit only what you need near the top … */
+/* … truncated 1477 chars — edit only what you need near the top … */
