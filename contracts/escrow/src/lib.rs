@@ -21,6 +21,17 @@
 //! - **Cancelled**— funds returned to creator. Terminal.
 //! - **Expired**  — deadline passed; funds returned to creator. Terminal.
 //!
+//! ## Funding
+//!
+//! `fund` pulls `amount` from the funder into the contract and records the
+//! cumulative `funded` amount on the escrow. Funding is rejected when the
+//! escrow is not in `Created`, when `amount` is zero or negative
+//! ([`EscrowError::InvalidAmount`]), or when the cumulative funded amount would
+//! exceed the escrow's `amount` ([`EscrowError::Overfunded`]). Replayed or
+//! repeated funding that would push the total past `amount` is therefore
+//! rejected, and the escrow transitions to `Funded` only once the full
+//! `amount` has been received. No state is mutated on a rejected funding call.
+//!
 //! ## Partial release
 //!
 //! [`EscrowContract::release`] accepts an explicit `amount` and supports
@@ -146,6 +157,8 @@ pub enum EscrowState {
 
 /// Persisted escrow record.
 ///
+/// `funded` tracks the cumulative amount received via `fund`; it starts at
+/// zero and must reach `amount` before the escrow transitions to `Funded`.
 /// `remaining` tracks the balance still held by the escrow. It starts equal to
 /// `amount` and is decremented by each partial release; the escrow transitions
 /// to `Released` only when `remaining` reaches zero.
@@ -156,6 +169,7 @@ pub struct Escrow {
     pub beneficiary: Address,
     pub asset: Address,
     pub amount: i128,
+    pub funded: i128,
     pub remaining: i128,
     pub state: EscrowState,
     pub deadline: u32,
@@ -204,40 +218,6 @@ pub enum EscrowError {
     AssetMismatch = 15,
     MetadataTooLong = 16,
     InvalidMetadata = 17,
-    NotCreated = 18,
-    ExtensionTooLong = 19,
-    TooManyExtensions = 20,
-    NotExpired = 21,
-    TransferFailed = 22,
-}
+    NotCrea
 
-// ---------------------------------------------------------------------------
-// Role helpers
-// ---------------------------------------------------------------------------
-
-/// Enforces that `caller` is the escrow's depositor (`creator`).
-///
-/// Requires `caller` auth and returns [`EscrowError::Unauthorized`] when the
-/// authenticated address is not the depositor.
-fn require_depositor(escrow: &Escrow, caller: &Address) {
-    caller.require_auth();
-    if *caller != escrow.creator {
-        panic_with_error!(&escrow_env_placeholder(), EscrowError::Unauthorized);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Metadata character policy
-// ---------------------------------------------------------------------------
-
-/// Returns `true` when every byte in `metadata` is a printable ASCII character
-/// (`0x20`–`0x7E`). Empty metadata is always accepted.
-fn is_supported_metadata(metadata: &String) -> bool {
-    let len = metadata.len();
-    if len == 0 {
-        return true;
-    }
-    let mut buf: [u8; 128] = [0u8; 128];
-    metadata.copy_into_slice(&
-
-/* … truncated 1477 chars — edit only what you need near the top … */
+/* … truncated 1291 chars — edit only what you need near the top … */
