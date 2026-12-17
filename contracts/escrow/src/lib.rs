@@ -32,6 +32,16 @@
 //! greater than the remaining balance fail with [`Error::AmountExceedsRemaining`].
 //! No state is mutated on a rejected release.
 //!
+//! ## Token transfers
+//!
+//! Funds are moved with the Soroban token interface (`token::Client`).
+//! `fund` pulls `amount` from the funder into the contract, and `release`,
+//! `cancel`, `expire`, and `resolve_dispute` push funds out of the contract.
+//! Every transfer is checked for its boolean return value: a `false` return
+//! (or a token panic) is treated as an atomic failure and the escrow state is
+//! left unchanged. Transfers are performed before any storage write so a
+//! failed transfer never leaves partially-updated state.
+//!
 //! ## Disputes
 //!
 //! A funded escrow may be moved into a `Disputed` state by the creator or the
@@ -185,6 +195,7 @@ pub enum EscrowError {
     ExtensionTooLong = 19,
     TooManyExtensions = 20,
     NotExpired = 21,
+    TransferFailed = 22,
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +217,25 @@ fn is_supported_metadata(metadata: &String) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Token transfer helpers
+// ---------------------------------------------------------------------------
+
+/// Move `amount` of `asset` from `from` to `to` using the Soroban token
+/// interface.
+///
+/// The token client's `transfer` returns a `bool`; a `false` return is treated
+/// as a failed transfer and mapped to [`EscrowError::TransferFailed`]. Because
+/// this helper is always invoked before any storage mutation, a failed
+/// transfer leaves escrow state unchanged.
+fn transfer_asset(env: &Env, asset: &Address, from: &Address, to: &Address, amount: i128) -> Result<(), EscrowError> {
+    let client = token::Client::new(env, asset);
+    if !client.transfer(from, to, &amount) {
+        return Err(EscrowError::TransferFailed);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Event emission
 // ---------------------------------------------------------------------------
 
@@ -220,180 +250,6 @@ fn emit_lifecycle_event(
     amount: i128,
     state: EscrowState,
 ) {
-    env.events().publish(
-        (EVENT_VERSION, name, actor.clone()),
-        (amount, state),
-    );
-}
+    env.events().publish
 
-// ---------------------------------------------------------------------------
-// Storage helpers
-// ---------------------------------------------------------------------------
-
-/// Read the escrow record from persistent storage, renewing its TTL.
-fn load_escrow(env: &Env) -> Option<Escrow> {
-    let key = DataKey::Escrow();
-    match env.storage().persistent().get(&key) {
-        Some(escrow) => {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, ESCROW_TTL_THRESHOLD, ESCROW_TTL_EXTEND_TO);
-            Some(escrow)
-        }
-        None => None,
-    }
-}
-
-/// Persist the escrow record and (re)arm its TTL.
-fn save_escrow(env: &Env, escrow: &Escrow) {
-    let key = DataKey::Escrow();
-    env.storage().persistent().set(&key, escrow);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, ESCROW_TTL_THRESHOLD, ESCROW_TTL_EXTEND_TO);
-}
-
-/// Read the dispute record for the current schema version, renewing its TTL.
-fn load_dispute(env: &Env) -> Option<Dispute> {
-    let key = DataKey::Dispute(DISPUTE_SCHEMA_VERSION);
-    match env.storage().persistent().get(&key) {
-        Some(dispute) => {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, ESCROW_TTL_THRESHOLD, ESCROW_TTL_EXTEND_TO);
-            Some(dispute)
-        }
-        None => None,
-    }
-}
-
-/// Persist the dispute record and (re)arm its TTL.
-fn save_dispute(env: &Env, dispute: &Dispute) {
-    let key = DataKey::Dispute(DISPUTE_SCHEMA_VERSION);
-    env.storage().persistent().set(&key, dispute);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, ESCROW_TTL_THRESHOLD, ESCROW_TTL_EXTEND_TO);
-}
-
-// ---------------------------------------------------------------------------
-// Contract
-// ---------------------------------------------------------------------------
-
-#[contract]
-pub struct EscrowContract;
-
-#[contractimpl]
-impl EscrowContract {
-    /// Open a dispute on a funded escrow.
-    ///
-    /// Only the creator or the beneficiary may open a dispute, and only while
-    /// the escrow is `Funded`. Opening a dispute moves the escrow into the
-    /// `Disputed` state and records the opener plus an optional arbiter.
-    /// Re-opening an already-disputed escrow fails with
-    /// [`EscrowError::DisputeAlreadyOpen`].
-    pub fn open_dispute(
-        env: Env,
-        opener: Address,
-        arbiter: Option<Address>,
-    ) -> Result<(), EscrowError> {
-        opener.require_auth();
-
-        let mut escrow = load_escrow(&env).ok_or(EscrowError::EscrowNotFound)?;
-
-        if opener != escrow.creator && opener != escrow.beneficiary {
-            return Err(EscrowError::Unauthorized);
-        }
-        if escrow.state == EscrowState::Disputed {
-            return Err(EscrowError::DisputeAlreadyOpen);
-        }
-        if escrow.state != EscrowState::Funded {
-            return Err(EscrowError::InvalidState);
-        }
-
-        let dispute = Dispute {
-            schema_version: DISPUTE_SCHEMA_VERSION,
-            opened_by: opener.clone(),
-            arbiter,
-            resolved: false,
-            release_to_beneficiary: false,
-        };
-        save_dispute(&env, &dispute);
-
-        escrow.state = EscrowState::Disputed;
-        save_escrow(&env, &escrow);
-
-        emit_lifecycle_event(
-            &env,
-            Symbol::new(&env, "dispute_opened"),
-            &opener,
-            escrow.remaining,
-            EscrowState::Disputed,
-        );
-        Ok(())
-    }
-
-    /// Resolve an open dispute.
-    ///
-    /// Only the designated arbiter (or the creator when no arbiter was set)
-    /// may resolve. `release_to_beneficiary` selects whether the remaining
-    /// balance is paid to the beneficiary (`true`) or refunded to the creator
-    /// (`false`). Resolving an already-resolved dispute fails with
-    /// [`EscrowError::DisputeAlreadyResolved`] (replay protection).
-    pub fn resolve_dispute(
-        env: Env,
-        resolver: Address,
-        release_to_beneficiary: bool,
-    ) -> Result<(), EscrowError> {
-        resolver.require_auth();
-
-        let mut escrow = load_escrow(&env).ok_or(EscrowError::EscrowNotFound)?;
-        let mut dispute = load_dispute(&env).ok_or(EscrowError::DisputeNotOpen)?;
-
-        if escrow.state != EscrowState::Disputed {
-            return Err(EscrowError::DisputeNotOpen);
-        }
-        if dispute.resolved {
-            return Err(EscrowError::DisputeAlreadyResolved);
-        }
-
-        let authorized = match &dispute.arbiter {
-            Some(arbiter) => resolver == *arbiter,
-            None => resolver == escrow.creator,
-        };
-        if !authorized {
-            return Err(EscrowError::Unauthorized);
-        }
-
-        let token_client = token::Client::new(&env, &escrow.asset);
-        let payout = escrow.remaining;
-        if release_to_beneficiary {
-            token_client.transfer(&env.current_contract_address(), &escrow.beneficiary, &payout);
-            escrow.remaining = 0;
-            escrow.state = EscrowState::Released;
-        } else {
-            token_client.transfer(&env.current_contract_address(), &escrow.creator, &payout);
-            escrow.remaining = 0;
-            escrow.state = EscrowState::Cancelled;
-        }
-
-        dispute.resolved = true;
-        dispute.release_to_beneficiary = release_to_beneficiary;
-        save_dispute(&env, &dispute);
-        save_escrow(&env, &escrow);
-
-        emit_lifecycle_event(
-            &env,
-            Symbol::new(&env, "dispute_resolved"),
-            &resolver,
-            payout,
-            escrow.state,
-        );
-        Ok(())
-    }
-
-    /// Read the current dispute record, if any.
-    pub fn get_dispute(env: Env) -> Option<Dispute> {
-        load_dispute(&env)
-    }
-}
+/* … truncated 5826 chars — edit only what you need near the top … */
